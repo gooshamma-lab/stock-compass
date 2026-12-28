@@ -1,0 +1,43 @@
+name: 장 마감 후 분석
+on:
+  schedule:
+    - cron: "37 11 * * 1-5"   # 평일 20:37 (한국 시간). 애프터마켓과 외국인, 기관 집계가 끝난 뒤
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: daily
+jobs:
+  analyse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.13", cache: pip, cache-dependency-path: pipeline/requirements.txt }
+      - run: pip install -q -r pipeline/requirements.txt
+      - name: 지난 시세 캐시
+        uses: actions/cache@v5
+        with:
+          path: pipeline/cache
+          key: prices-${{ github.run_id }}
+          restore-keys: prices-
+      - name: 지난 추천 기록 이어받기
+        run: |
+          mkdir -p public/data
+          if git fetch --depth 1 origin live; then git show FETCH_HEAD:public/data/history.json > public/data/history.json || rm -f public/data/history.json; fi
+      - name: 수집, 학습, 추천
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python -m pipeline.run
+      - name: live 브랜치에 올리기 (Vercel이 이 브랜치를 배포)
+        env:
+          # Vercel 무료 요금제는 비공개 저장소에서 소유자가 쓴 커밋만 배포한다. 봇 이름이면 막힌다.
+          OWNER: ${{ github.repository_owner }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+        run: |
+          git config user.name "$OWNER"
+          git config user.email "$OWNER_ID+$OWNER@users.noreply.github.com"
+          git checkout -B live
+          git add -f public/data
+          git commit -m "$(date -u -d '+9 hours' +%F) 분석 결과"
+          git push --force origin live

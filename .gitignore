@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.vercel/
+.env*
+pipeline/cache/
+__pycache__/
+.pytest_cache/
+# 분석 결과는 매일 자동 작업이 live 브랜치에만 올린다
+public/data/
