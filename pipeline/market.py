@@ -1,4 +1,4 @@
-"""시황: 공포 탐욕 지수와 시장 국면."""
+"""시황: 공포 탐욕 지수, 시장 국면, 업종과 테마, 많이 움직인 종목."""
 from __future__ import annotations
 
 import numpy as np
@@ -66,9 +66,68 @@ def regime(kospi: pd.Series, close: pd.DataFrame) -> dict:
     past = fwd[lab.index][lab == now].dropna()
     r = close.pct_change(fill_method=None).iloc[-1]
     return {"label": now, "points": int(pts.iloc[-1]),
-            "checks": [{"t": "KOSPI가 200일 평균 위", "ok": bool(ks.iloc[-1] > m200.iloc[-1])},
-                       {"t": "KOSPI가 60일 평균 위", "ok": bool(ks.iloc[-1] > m60.iloc[-1])},
-                       {"t": "60일 평균이 오르는 중", "ok": bool(m60.iloc[-1] > m60.iloc[-21])},
-                       {"t": "절반 넘는 종목이 120일 평균 위", "ok": bool(br.iloc[-1] > 0.5)}],
+            "checks": [{"t": t, "ok": bool(a > b), "now": round(float(a), 4), "line": round(float(b), 4)} for t, a, b in (
+                ("코스피가 200일 평균 위", ks.iloc[-1], m200.iloc[-1]), ("코스피가 60일 평균 위", ks.iloc[-1], m60.iloc[-1]),
+                ("60일 평균이 오르는 중", m60.iloc[-1], m60.iloc[-21]), ("절반 넘는 종목이 120일 평균 위", br.iloc[-1], .5))],
             "breadth": round(float(br.iloc[-1]), 3), "past20": round(float(past.mean()), 4), "pastUp": round(float((past > 0).mean()), 3),
             "pastN": int(len(past)), "up": int((r > 0).sum()), "down": int((r < 0).sum()), "flat": int((r == 0).sum())}
+
+
+SPANS = (1, 5, 20)      # 등락률을 재는 기간 (거래일)
+
+
+def changes(panel: dict[str, pd.DataFrame], official: dict[str, float]) -> pd.DataFrame:
+    """종목별 하루, 1주, 1개월 등락률. 하루는 거래소 수치가 있으면 그것을 쓴다."""
+    c = panel["close"].ffill()
+    out = pd.DataFrame({n: c.iloc[-1] / c.iloc[-1 - n] - 1 for n in SPANS})
+    out[1] = pd.Series(official, dtype=float).reindex(out.index).fillna(out[1])
+    out["value"] = (panel["close"].iloc[-1] * panel["volume"].iloc[-1]).astype(float)
+    out["high"] = panel["close"].iloc[-1] >= c.iloc[-250:].max()
+    return out
+
+
+def _row(info: pd.DataFrame, ch: pd.DataFrame, c: str) -> dict:
+    return {"code": c, "name": info.at[c, "name"], "cap": float(info.at[c, "marcap"] or 0), "chg": [round(float(ch.at[c, n]), 4) for n in SPANS]}
+
+
+def sectors(groups: list[dict], info: pd.DataFrame, ch: pd.DataFrame, show: int = 9) -> list[dict]:
+    """업종별 시가총액과 시가총액 가중 등락률. 큰 종목 몇 개를 함께 담아 화면에서 면적으로 그린다."""
+    out = []
+    for g in groups:
+        codes = [c for c in g["codes"] if c in ch.index and c in info.index and np.isfinite(ch.at[c, 1])]
+        if not codes or g["name"].startswith("기타"):
+            continue
+        cap = info.loc[codes, "marcap"].astype(float).fillna(0)
+        x = ch.loc[codes]
+        if cap.sum() <= 0:
+            continue
+        big = cap.sort_values(ascending=False).index[:show]
+        out.append({"id": g["no"], "name": g["name"], "cap": float(cap.sum()), "n": len(codes), "up": int((x[1] > 0).sum()),
+                    "chg": [round(float((x[n].fillna(0) * cap).sum() / cap.sum()), 4) for n in SPANS], "top": [_row(info, ch, c) for c in big]})
+    return sorted(out, key=lambda g: -g["cap"])
+
+
+def themes(groups: list[dict], info: pd.DataFrame, ch: pd.DataFrame, show: int = 10) -> list[dict]:
+    """테마별 평균 등락률. 기간마다 가장 강한 것과 약한 것만 남긴다."""
+    out = []
+    for g in groups:
+        codes = [c for c in g["codes"] if c in ch.index and c in info.index and np.isfinite(ch.at[c, 1])]
+        if len(codes) < 4:
+            continue
+        x = ch.loc[codes]
+        lead = x[1].sort_values(ascending=False).index[:5]
+        out.append({"name": g["name"], "n": len(codes), "chg": [round(float(x[n].mean()), 4) for n in SPANS], "top": [_row(info, ch, c) for c in lead]})
+    keep = set()
+    for j in range(len(SPANS)):
+        order = sorted(range(len(out)), key=lambda i: out[i]["chg"][j])
+        keep |= {*order[:show], *order[-show:]}
+    return [out[i] for i in sorted(keep)]
+
+
+def movers(info: pd.DataFrame, ch: pd.DataFrame, n: int = 10) -> dict[str, list[dict]]:
+    """많이 오른, 많이 내린, 거래가 몰린, 52주 최고가를 새로 쓴 종목. 시가총액 500억원, 거래대금 30억원 이상만."""
+    x = ch[(info["marcap"].reindex(ch.index).fillna(0) >= 5e10) & (ch["value"] >= 3e9)]
+    row = lambda c: {**_row(info, ch, c), "value": float(ch.at[c, "value"])}
+    pick = lambda s: [row(c) for c in s.index[:n]]
+    return {"up": pick(x[1].sort_values(ascending=False)), "down": pick(x[1].sort_values()), "value": pick(x["value"].sort_values(ascending=False)),
+            "high": pick(x[x["high"]]["value"].sort_values(ascending=False))}

@@ -1,22 +1,23 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import type { Detail, Profile, Quotes, Summary, Vol } from './types';
+import type { Detail, Horizon, Profile, Quotes, Reach, Stock, Summary, Vol } from './types';
 
-export const won = (n: number) => Math.round(n).toLocaleString('ko-KR');
-export const pct = (x: number, d = 1) => `${x > 0 ? '+' : x < 0 ? '−' : ''}${Math.abs(x * 100).toFixed(d)}%`;
-export const share = (x: number, d = 0) => `${(x * 100).toFixed(d)}%`;
+export const won = (n: number) => Math.round(n).toLocaleString('ko-KR').replace('-', '−');
+export const pct = (x: number, d = 1) => { const r = +(x * 100).toFixed(d); return `${r > 0 ? '+' : r < 0 ? '−' : ''}${Math.abs(r).toFixed(d)}%`; };
+/** 두 수익률의 차이 */
+export const gap = (x: number, d = 1) => `${pct(x, d)}p`;
+export const share = (x: number, d = 0) => `${(x * 100).toFixed(d).replace('-', '−')}%`;
 export const dir = (x: number) => (x > 0 ? 'up' : x < 0 ? 'down' : 'flat');
 export const day = (iso: string) => { const [y, m, d] = iso.split('-'); return `${y}. ${+m}. ${+d}.`; };
 export const shortDay = (iso: string) => { const [, m, d] = iso.split('-'); return `${+m}월 ${+d}일`; };
 /** 원 단위 금액을 조, 억으로 */
 export const big = (n: number) => {
-  const a = Math.abs(n);
-  if (a >= 1e12) return `${(n / 1e12).toLocaleString('ko-KR', { maximumFractionDigits: a >= 1e13 ? 0 : 1 })}조`;
-  if (a >= 1e8) return `${Math.round(n / 1e8).toLocaleString('ko-KR')}억`;
-  return `${Math.round(n / 1e4).toLocaleString('ko-KR')}만`;
+  const a = Math.abs(n), sign = n < 0 ? '−' : '';
+  if (a >= 1e12) return `${sign}${(a / 1e12).toLocaleString('ko-KR', { maximumFractionDigits: a >= 1e13 ? 0 : 1 })}조`;
+  if (a >= 1e8) return `${sign}${won(a / 1e8)}억`;
+  return `${sign}${won(a / 1e4)}만`;
 };
 export const VOL: Record<Vol, string> = { low: '변동 작음', mid: '변동 보통', high: '변동 큼' };
 export const HORIZON = { swing: { name: '단기', span: '1~2주' }, mid: { name: '중기', span: '1~3개월' } } as const;
-export const verdict = (score: number) => (score >= 75 ? '강한 관심' : score >= 60 ? '관심' : score >= 40 ? '관망' : '피하기');
 
 /* ---------- 데이터 ---------- */
 const cache = new Map<string, Promise<unknown>>();
@@ -40,7 +41,7 @@ export function useData<T>(path: string): { data?: T; error?: boolean } {
   }, [path]);
   return s.path === path ? s : {};
 }
-const SHARD = 20; // pipeline/run.py의 SHARD와 같아야 한다
+const SHARD = 5; // pipeline/run.py의 SHARD와 같아야 한다
 /** at: summary.stocks 안에서의 순서 */
 export function useDetail(code: string, at: number): { data?: Detail; error?: boolean } {
   const { data, error } = useData<Record<string, Detail>>(`stocks/${Math.floor(at / SHARD)}.json`);
@@ -58,30 +59,23 @@ export const session = (now = new Date()) => (!marketOpen(now) ? null : kstNow(n
 export interface Live { quotes: Quotes; index: Record<string, [number, number]>; at: string | null; traded: string | null }
 const NO_LIVE: Live = { quotes: {}, index: {}, at: null, traded: null };
 
-/** 거래 시간에는 1분마다, 그 밖에는 처음 한 번만 받는다. 실패하면 마감 시세를 그대로 보여 준다.
- *  시가총액 목록에 없는 작은 종목은 코드로 한 번 더 묻는다. */
-export function useLive(codes: string[] | undefined): Live {
+/** 거래 시간에는 1분마다, 그 밖에는 처음 한 번만 받는다. 실패하면 마감 시세를 그대로 보여 준다. */
+export function useLive(): Live {
   const [live, set] = useState(NO_LIVE);
   useEffect(() => {
-    if (!codes) return;
     let on = true;
-    const ask = async (q = '') => {
-      const r = await fetch(`${import.meta.env.BASE_URL}api/quotes${q}`);
-      return r.ok && (r.headers.get('content-type') ?? '').includes('json') ? ((await r.json()) as Live) : null;
-    };
     const pull = async () => {
       try {
-        const j = await ask();
-        if (!j?.quotes) return;
-        const left = codes.filter((c) => !j.quotes[c]).sort().slice(0, 40);
-        const more = left.length ? await ask(`?codes=${left.join()}`).catch(() => null) : null;
-        if (on) set({ ...j, quotes: { ...j.quotes, ...more?.quotes } });
+        const r = await fetch(`${import.meta.env.BASE_URL}api/quotes`);
+        if (!r.ok || !(r.headers.get('content-type') ?? '').includes('json')) return;
+        const j = (await r.json()) as Live;
+        if (on && j?.quotes) set(j);
       } catch { /* 마감 데이터 유지 */ }
     };
     pull();
     const id = setInterval(() => { if (marketOpen() && document.visibilityState === 'visible') pull(); }, 60_000);
     return () => { on = false; clearInterval(id); };
-  }, [codes]);
+  }, []);
   return live;
 }
 
@@ -110,6 +104,8 @@ function stored<T>(key: string, init: T) {
 }
 export const profile = stored<Profile>('compass.profile', { horizon: 'swing', risk: 'normal', capital: 10_000_000 });
 export const watch = stored<string[]>('compass.watch', []);
+/** 실제로 산 가격과 수량. 관심종목에서 적는다. */
+export const mine = stored<Record<string, { p: number; q: number }>>('compass.mine', {});
 export const RISK = {
   safe: { name: '안정', loss: 0.005, desc: '크게 흔들리는 종목은 빼고, 한 번 틀려도 투자금의 0.5%만 잃도록 삽니다.' },
   normal: { name: '보통', loss: 0.01, desc: '한 번 틀리면 투자금의 1%를 잃는 크기로 삽니다.' },
@@ -130,5 +126,38 @@ export function josa(word: string, a: string, b: string) {
   if (c >= 0xac00 && c <= 0xd7a3) return word + ((c - 0xac00) % 28 ? a : b);
   return word + (/[013678LMNR]$/i.test(word) ? a : b);
 }
+
+/** 종목 찾기. 이름, 코드, 초성(ㅅㅅㅈㅈ)으로 찾는다. */
+const CHO = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
+const initials = (t: string) => [...t].map((c) => { const k = c.charCodeAt(0) - 0xac00; return k >= 0 && k < 11172 ? CHO[Math.floor(k / 588)] : c; }).join('');
+export function find(stocks: Stock[], q: string): Stock[] {
+  const k = q.trim().toLowerCase().replace(/\s/g, '');
+  if (!k) return [];
+  const at = (s: Stock) => { const n = s.name.toLowerCase().replace(/\s/g, ''); return /^[ㄱ-ㅎ]+$/.test(k) ? initials(n).indexOf(k) : s.code.startsWith(k) ? 0 : n.indexOf(k); };
+  return stocks.map((s) => ({ s, i: at(s) })).filter((x) => x.i >= 0).sort((a, b) => Math.sign(a.i) - Math.sign(b.i) || (b.s.cap ?? 0) - (a.s.cap ?? 0)).map((x) => x.s);
+}
+
+/* ---------- 앞으로의 가격 ---------- */
+/** 예상 범위를 이루는 분위수. pipeline/forecast.py의 FAN과 같아야 한다. */
+export const FAN = [.025, .05, .1, .15, .2, .25, .3, .35, .4, .45, .5, .55, .6, .65, .7, .75, .8, .85, .9, .95, .975];
+/** 오름차순 값 v와 그 분위수 p에서 x 이하일 확률 */
+export function below(v: number[], p: (i: number) => number, x: number) {
+  const n = v.length;
+  if (x < v[0]) return p(0) > 0.001 ? p(0) / 2 : 0;
+  if (x >= v[n - 1]) return p(n - 1) < 0.999 ? (1 + p(n - 1)) / 2 : 1;
+  let i = 0;
+  while (v[i + 1] <= x) i++;
+  return p(i) + ((x - v[i]) / (v[i + 1] - v[i] || 1)) * (p(i + 1) - p(i));
+}
+/** 기한 안에 오늘 종가 대비 m(천분율)인 가격에 한 번이라도 닿을 확률 */
+export const touch = (r: Reach, m: number) => (m >= 0 ? 1 - below(r.up, (i) => i / (r.up.length - 1), m) : below(r.down, (i) => i / (r.down.length - 1), m));
+/** j거래일 뒤에 오늘보다 높을 확률 */
+export const rise = (fan: number[][], j: number) => 1 - below(fan.map((q) => q[j - 1]), (i) => FAN[i], 0);
+/** 호가 단위로 맞춘 가격 */
+export const tick = (p: number) => (p < 2e3 ? 1 : p < 5e3 ? 5 : p < 2e4 ? 10 : p < 5e4 ? 50 : p < 2e5 ? 100 : p < 5e5 ? 500 : 1e3);
+export const snap = (p: number) => Math.round(p / tick(p)) * tick(p);
+/** 매매 규칙대로 했을 때 비용을 빼고 남는 비율 */
+export const COST = 0.005;
+export const names: Record<Horizon, string> = { swing: '단기', mid: '중기' };
 
 export const go = (r: string) => { location.hash = r; };

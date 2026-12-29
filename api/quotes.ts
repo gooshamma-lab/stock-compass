@@ -1,7 +1,7 @@
 /** 장중 시세. 네이버 금융의 시가총액 목록을 읽어 종목 코드별 현재가와 등락률로 줄인다. */
 const BASE = 'https://m.stock.naver.com/api';
 const HEAD = { 'User-Agent': 'Mozilla/5.0 (compatible; stock-compass/0.1; personal use)' };
-const PAGES = { KOSPI: 5, KOSDAQ: 6 } as const;
+const PAGES = { KOSPI: 10, KOSDAQ: 19 } as const; // 100개씩, 상장 종목 전부
 
 export const num = (x: unknown): number | null => {
   if (x == null) return null;
@@ -27,15 +27,7 @@ export function toQuotes(pages: any[]) {
   return { quotes, traded };
 }
 
-/** ?codes= 로 받은 종목 코드. 형식이 다른 값은 버리고 40개까지만 쓴다. */
-export const wanted = (url: string) => [...new Set((new URL(url).searchParams.get('codes') ?? '').split(','))].filter((c) => /^[0-9A-Z]{6}$/.test(c)).slice(0, 40);
-
-export async function GET(req: Request): Promise<Response> {
-  const codes = wanted(req.url);
-  if (codes.length) {
-    const got = await Promise.allSettled(codes.map((c) => json(`stock/${c}/basic`)));
-    return reply({ ...toQuotes([{ stocks: got.flatMap((p) => (p.status === 'fulfilled' ? [p.value] : [])) }]), index: {} });
-  }
+export async function GET(_req?: Request): Promise<Response> {
   const lists = Object.entries(PAGES).flatMap(([m, n]) => Array.from({ length: n }, (_, i) => `stocks/marketValue/${m}?page=${i + 1}&pageSize=100`));
   const [pages, ks, kq] = await Promise.all([
     Promise.allSettled(lists.map(json)), json('index/KOSPI/basic').catch(() => null), json('index/KOSDAQ/basic').catch(() => null),

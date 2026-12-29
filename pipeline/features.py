@@ -1,4 +1,4 @@
-"""가격, 거래량, 외국인 지분율로 만드는 지표. 모든 값은 해당 날짜 종가까지의 정보만 쓴다."""
+"""가격, 거래량, 투자자별 수급으로 만드는 지표. 모든 값은 해당 날짜 종가까지의 정보만 쓴다."""
 from __future__ import annotations
 
 import warnings
@@ -22,6 +22,21 @@ LABELS = {
     "mkt20": "시장 20일 수익률", "mkt60": "시장 60일 수익률", "mktvol": "시장 변동성", "breadth": "상승 추세 종목 비율",
 }
 MARKET = ["mkt20", "mkt60", "mktvol", "breadth"]
+SPANS = (1, 5, 20, 60)
+WHO = {"f": "외국인", "i": "기관", "p": "개인"}
+FLOW = [f"{a}{n}" for a in WHO for n in SPANS] + [f"{a}pos" for a in WHO] + ["fi5", "fi20", "fi60"]
+LABELS |= {f"{a}{n}": f"{w} 순매수({n}일)" for a, w in WHO.items() for n in SPANS} | {f"{a}pos": f"{w}이 산 날의 비율(20일)" for a, w in WHO.items()}
+LABELS |= {f"fi{n}": f"외국인+기관 순매수({n}일)" for n in (5, 20, 60)}
+
+
+# 점수를 만든 이유를 묶어 보여 줄 때 쓴다
+GROUPS = {
+    "추세": ("ret20", "ret60", "ret120", "mom12_1", "ma20", "ma60", "ma120", "ma20_60", "hi52", "lo52"),
+    "단기 과열": ("ret1", "ret5", "ret10", "ma5", "rsi", "macd", "bbp", "stoch", "clv", "max20", "skew"),
+    "흔들림": ("bbw", "atrp", "vol20", "volr"),
+    "거래량": ("vr5", "vr1", "obv", "mfi", "liq"),
+    "수급": ("fr5", "fr20", "fr60", *FLOW),
+}
 
 
 def rsi(c: pd.DataFrame, n: int = 14) -> pd.DataFrame:
@@ -85,6 +100,25 @@ def compute(p: dict[str, pd.DataFrame], keep: np.ndarray | None = None) -> dict[
     for n in (5, 20, 60):
         put(f"fr{n}", fr - fr.shift(n))
     put("liq", (c * v).rolling(60, min_periods=40).median())
+    return out
+
+
+def flow_features(flow: dict[str, np.ndarray], keep: np.ndarray) -> dict[str, np.ndarray]:
+    """투자자별 순매수가 전체 거래량에서 차지한 비율. 같은 날의 원래 거래량으로 나누므로 액면분할에 영향받지 않는다."""
+    a = int(np.isfinite(flow["v"]).any(1).argmax())             # 수급 자료가 시작되는 날
+    rows = keep[keep >= a]
+    part = lambda n: max(1, int(n * .7))
+    total = lambda x, n: pd.DataFrame(x[a:]).rolling(n, min_periods=part(n)).sum().to_numpy("float32")[rows - a]
+    vol, got = {n: total(flow["v"], n) for n in SPANS}, {}
+    for w in WHO:
+        got |= {f"{w}{n}": total(flow[w], n) / vol[n] for n in SPANS}
+        x = pd.DataFrame(flow[w][a:])
+        got[f"{w}pos"] = (x > 0).astype("float32").where(x.notna()).rolling(20, min_periods=14).mean().to_numpy("float32")[rows - a]
+    got |= {f"fi{n}": got[f"f{n}"] + got[f"i{n}"] for n in (5, 20, 60)}
+    out = {}
+    for k in FLOW:
+        out[k] = np.full((len(keep), flow["v"].shape[1]), np.nan, "float32")
+        out[k][keep >= a] = np.where(np.isfinite(got[k]), got[k], np.nan)
     return out
 
 

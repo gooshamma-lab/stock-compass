@@ -1,4 +1,4 @@
-"""시세, 재무, 수급, 뉴스 수집. 네이버 금융과 야후 파이낸스의 공개 응답을 사용한다.
+"""시세, 재무, 수급, 뉴스, 업종, 증권사 의견, 공시 수집. 네이버 금융과 야후 파이낸스의 공개 응답을 사용한다.
 
 네이버 응답은 공식 문서가 없는 형식이라 언제든 바뀔 수 있다. 그래서 파싱에 실패하면
 값을 지어내지 않고 None 또는 빈 목록을 돌려준다.
@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import ast
+import csv
 import datetime as dt
+import html
+import io
 import json
 import pathlib
 import re
@@ -88,7 +91,8 @@ def listing() -> pd.DataFrame:
                     continue
                 rows.append({"code": code, "name": name, "market": market,
                              "marcap": num(s.get("marketValueRaw")) or (num(s.get("marketValue")) or 0) * 1e8,
-                             "rate": num(s.get("fluctuationsRatio")), "traded": str(s.get("localTradedAt") or "")[:10]})
+                             "rate": num(s.get("fluctuationsRatio")), "traded": str(s.get("localTradedAt") or "")[:10],
+                             "now": num(s.get("closePrice")), "value": num(s.get("accumulatedTradingValueRaw"))})
             if len(items) < 100:
                 break
             page += 1
@@ -260,21 +264,63 @@ def _finance(code: str, period: str) -> dict | None:
     return out if "revenue" in out or "bps" in out else None
 
 
-def flows(code: str, days: int = 60) -> list[dict]:
-    """외국인, 기관, 개인 일별 순매수 수량. 최신순 응답을 과거순으로 바꾼다."""
-    rows, last = [], None
-    for _ in range(max(1, days // 60)):
-        params = {"pageSize": 60}
-        if last:
-            params["bizdate"] = last
-        j = get_json(f"https://m.stock.naver.com/api/stock/{code}/trend", params)
-        if not isinstance(j, list) or not j:
-            break
-        rows += j
-        last = j[-1].get("bizdate")
-    out = [{"d": r.get("bizdate"), "f": num(r.get("foreignerPureBuyQuant")), "i": num(r.get("organPureBuyQuant")),
-            "p": num(r.get("individualPureBuyQuant"))} for r in rows]
-    return [r for r in out if r["d"] and r["f"] is not None][::-1][-days:]
+def flow_page(code: str, before: str) -> list[tuple] | None:
+    """before(YYYYMMDD) 직전 60거래일의 외국인, 기관, 개인 순매수 수량과 그날 거래량."""
+    j = get_json(f"https://m.stock.naver.com/api/stock/{code}/trend", {"pageSize": 60, "bizdate": before})
+    if not isinstance(j, list):
+        return None
+    keys = ("foreignerPureBuyQuant", "organPureBuyQuant", "individualPureBuyQuant", "accumulatedTradingVolume")
+    return [(pd.Timestamp(r["bizdate"]), *(num(r.get(k)) for k in keys)) for r in j if r.get("bizdate")]
+
+
+def flow_history(want: np.ndarray, dates: pd.DatetimeIndex, codes: np.ndarray, workers: int = 8, minutes: float = 40) -> dict[str, np.ndarray]:
+    """want가 참인 (날짜, 종목)의 투자자별 순매수를 채워 {"f", "i", "p", "v"} 행렬로 돌려준다.
+
+    받은 것은 한 파일에 쌓아 다음 날에는 새 날짜만 받는다. 처음에는 요청이 3만 번 가까이 되므로 minutes를 넘기면 멈추고 다음 실행 때 이어받는다."""
+    path, cols = CACHE / "flows.parquet", ["f", "i", "p", "v"]
+    old = pd.read_parquet(path) if path.exists() else pd.DataFrame({"c": pd.Series(dtype=str), "d": pd.Series(dtype="datetime64[ns]"), **{k: pd.Series(dtype="float32") for k in cols}})
+    place, column = pd.Series(np.arange(len(dates)), dates), {str(c): j for j, c in enumerate(codes)}
+    n, end = len(dates), time.time() + minutes * 60
+    seen = np.zeros(want.shape, bool)
+    di, si = old["d"].map(place), old["c"].map(column)
+    ok = (di.notna() & si.notna()).to_numpy()
+    seen[di[ok].astype(int), si[ok].astype(int)] = True
+    seen[-3:] = False                                          # 마지막 며칠은 확정값으로 다시 받는다
+    miss = want & ~seen
+
+    def fill(j: int) -> list[tuple]:
+        code, left, out = str(codes[j]), np.flatnonzero(miss[:, j]), []
+        while len(left) and time.time() < end:
+            top = left[-1]
+            before = dates[top + 1] if top + 1 < n else dates[top] + pd.Timedelta(days=1)
+            page = flow_page(code, before.strftime("%Y%m%d"))
+            low = top - 59
+            if page:
+                low = min(int(np.searchsorted(dates, page[-1][0])), top)
+                got = {r[0] for r in page}
+                out += [(code, *r) for r in page]
+                out += [(code, dates[i], None, None, None, None) for i in range(low, top + 1) if dates[i] not in got]    # 거래정지로 빈 날
+            left = left[left < low]
+        return out
+    todo = np.flatnonzero(miss.any(0))
+    with ThreadPoolExecutor(workers) as ex:
+        new = [r for rows in ex.map(fill, todo) for r in rows]
+    if new:
+        new = pd.DataFrame(new, columns=["c", "d", *cols]).astype({k: "float32" for k in cols})
+        old = pd.concat([old, new], ignore_index=True).drop_duplicates(["c", "d"], keep="last").sort_values(["c", "d"], ignore_index=True)
+        CACHE.mkdir(exist_ok=True)
+        old.to_parquet(path, compression="zstd")
+    out = {k: np.full(want.shape, np.nan, "float32") for k in cols}
+    di, si = old["d"].map(place), old["c"].map(column)
+    ok = (di.notna() & si.notna()).to_numpy()
+    for k in cols:
+        out[k][di[ok].astype(int), si[ok].astype(int)] = old[k].to_numpy("float32")[ok]
+    print(f"수급 이력: {len(todo)}종목에서 {len(new)}행 새로 받음, 필요한 날의 {np.isfinite(out['f'][want]).mean():.1%} 확보", flush=True)
+    return out
+
+
+def unescape(t: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", t)).strip()
 
 
 def news(code: str, n: int = 8) -> list[dict]:
@@ -282,18 +328,116 @@ def news(code: str, n: int = 8) -> list[dict]:
     out = []
     for group in j if isinstance(j, list) else []:
         for it in (group.get("items") or [])[:1]:
-            title = re.sub(r"<[^>]+>", "", it.get("titleFull") or it.get("title") or "")
-            title = (title.replace("&quot;", '"').replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-                     .replace("&apos;", "'").replace("&#39;", "'"))
+            title = unescape(it.get("titleFull") or it.get("title") or "")
             office, article = it.get("officeId"), it.get("articleId")
             out.append({"t": title, "s": it.get("officeName", ""), "d": str(it.get("datetime", ""))[:12],
                         "u": f"https://n.news.naver.com/mnews/article/{office}/{article}" if office and article else None})
     return [x for x in out if x["t"]][:n]
 
 
-def industry(code: str) -> str | None:
+# ---------------------------------------------------------------- 업종, 테마, 증권사 의견, 공시, 시장 수급
+def _pages(url: str, key: str) -> list[dict]:
+    out, page = [], 1
+    while True:
+        items = (get_json(url, {"page": page, "pageSize": 100}) or {}).get(key) or []
+        out += items
+        if len(items) < 100:
+            return out
+        page += 1
+
+
+def groups(kind: str, workers: int = 6) -> list[dict]:
+    """kind: industry(업종) 또는 theme(테마). 이름, 오늘 등락률, 소속 종목 코드."""
+    base = f"https://m.stock.naver.com/api/stocks/{kind}"
+    heads = [g for g in _pages(base, "groups") if g.get("no") and g.get("name")]
+    with ThreadPoolExecutor(workers) as ex:
+        lists = list(ex.map(lambda g: _pages(f"{base}/{g['no']}", "stocks"), heads))
+    return [{"no": g["no"], "name": tidy(g["name"]), "chg": (num(g.get("changeRate")) or 0) / 100,
+             "codes": [x["itemCode"] for x in m if x.get("itemCode")]} for g, m in zip(heads, lists)]
+
+
+# 네이버 업종 이름은 띄어쓰기가 없어 화면에서 읽기 어렵다.
+_NAMES = {"반도체와반도체장비": "반도체", "우주항공과국방": "우주항공·국방", "에너지장비및서비스": "에너지장비", "건강관리기술": "의료 IT", "건강관리장비와용품": "의료기기",
+          "건강관리업체및서비스": "의료서비스", "생명과학도구및서비스": "생명과학 도구", "생물공학": "바이오", "인터넷과카탈로그소매": "인터넷 쇼핑", "디스플레이장비및부품": "디스플레이 장비",
+          "무역회사와판매업체": "무역", "양방향미디어와서비스": "인터넷 플랫폼", "전자장비와기기": "전자부품", "백화점과일반상점": "백화점", "항공화물운송과물류": "물류",
+          "호텔,레스토랑,레저": "호텔·레저", "방송과엔터테인먼트": "엔터테인먼트", "상업서비스와공급품": "상업서비스", "다각화된통신서비스": "유선통신", "다각화된소비자서비스": "소비자서비스",
+          "섬유,의류,신발,호화품": "의류·패션", "컴퓨터와주변기기": "컴퓨터", "레저용장비와제품": "레저용품", "가정용기기와용품": "가전", "식품과기본식료품소매": "식료품 소매",
+          "석유와가스": "정유·가스", "종이와목재": "제지", "도로와철도운송": "육상운송", "게임엔터테인먼트": "게임", "무선통신서비스": "이동통신"}
+tidy = lambda name: _NAMES.get(name, name)
+
+
+def opinion(code: str) -> dict | None:
+    """증권사 목표주가 평균, 투자의견 평균(1 매도 ~ 5 적극 매수), 추정 PER, 배당수익률."""
     j = get_json(f"https://m.stock.naver.com/api/stock/{code}/integration")
-    return (j or {}).get("industryCode")
+    if not j:
+        return None
+    info, cons = {t.get("code"): num(t.get("value")) for t in j.get("totalInfos") or []}, j.get("consensusInfo") or {}
+    out = {"target": num(cons.get("priceTargetMean")), "rec": num(cons.get("recommMean")), "at": cons.get("createDate"),
+           "cper": info.get("cnsPer"), "dy": info.get("dividendYieldRatio"), "own": info.get("foreignRate")}
+    return out if any(v is not None for v in out.values()) else None
+
+
+def reports(code: str, n: int = 6) -> list[dict]:
+    """증권사 리포트 제목. 본문은 가져오지 않고 목표주가를 올렸는지 내렸는지만 읽는다."""
+    j = get_json(f"https://m.stock.naver.com/api/research/stock/{code}", {"pageSize": n})
+    out = []
+    for r in j if isinstance(j, list) else []:
+        text = f"{r.get('title', '')} {r.get('previewContent', '')}"
+        m = re.search(r"목표\s?주?가[^.]{0,30}?\d[\d,.]*\s?만?\s?원[^.]{0,14}?(상향|하향)", text)
+        out.append({"t": unescape(r.get("title") or ""), "s": r.get("brokerName", ""), "d": str(r.get("writeDate", "")), "id": r.get("researchId"),
+                    "move": {"상향": 1, "하향": -1}.get(m[1] if m else "", 0)})
+    return [x for x in out if x["t"]][:n]
+
+
+# 공시 제목을 읽어 주가에 부담이 되는 종류와 반가운 종류를 가른다. 의례적인 안내는 싣지 않는다.
+NOISE = re.compile(r"가격제한폭|주주명부폐쇄|기준일|기업설명회|배당락|투자유의안내|주주총회\s?소집|감사보고서|정기주주총회|업종변경|소수계좌|특정계좌|단일계좌|종가급변|상한가잔량|지정해제 및")
+NEUTRAL = re.compile(r"종속회사|자회사의|미지정|유예|해제|만기전|신탁계약\s?해지|정지\((?:무상증자|단일판매)|우B?\)$")
+SERIOUS = re.compile(r"횡령|배임|상장폐지|관리종목|불성실|부도|회생|파산|투자위험|감사의견")
+BAD = re.compile(r"유상증자|전환사채|신주인수권|교환사채|자기주식\s?처분|소송|정지|투자경고|투자주의|감자(?!\(주식소각)|해지")
+GOOD = re.compile(r"공급계약\s?체결|자기주식\s?취득|(?:소각|무상증자|배당)\s?결정|기업가치\s?제고|신규시설투자|특허권?\s?취득")
+_COMPANY = re.compile(r"^(?:(?:주식회사|\(주\)|㈜)\s+\S+|\S+\s+(?:주식회사|\(주\))|\S+)\s+(?=\S)")
+
+
+def headline(title: str) -> str:
+    """공시 제목 앞에 붙은 회사 이름을 뗀다."""
+    t = unescape(title).strip()
+    return t[t.index("[투자주의]"):] if "[투자주의]" in t else _COMPANY.sub("", t, count=1)
+
+
+def weigh(t: str) -> int:
+    """-2 회사가 위태로운 일, -1 주가에 부담이 되는 종류, 1 반가운 종류, 0 판단하지 않음 (자회사 공시와 지정 해제 등)."""
+    if NEUTRAL.search(t):
+        return 0
+    if SERIOUS.search(t):
+        return -1 if "출자법인" in t else -2
+    return -1 if BAD.search(t) else 1 if GOOD.search(t) else 0
+
+
+def disclosures(code: str, n: int = 8) -> list[dict]:
+    """공시 제목과 종류 (k는 weigh의 값)."""
+    j = get_json(f"https://m.stock.naver.com/api/stock/{code}/disclosure", {"pageSize": 30, "page": 1})
+    out = []
+    for r in j if isinstance(j, list) else []:
+        t = headline(r.get("title") or "")
+        out.append({"t": t, "d": str(r.get("datetime", ""))[:10], "k": weigh(t), "id": r.get("disclosureId")})
+    return [x for x in out if x["t"] and not NOISE.search(x["t"])][:n]
+
+
+def market_flows(days: list[str]) -> dict[str, list[dict]]:
+    """시장별 개인, 외국인, 기관 순매수 (억원). 이미 받은 날은 캐시를 쓴다. days는 YYYYMMDD."""
+    path = CACHE / "market_flows.json"
+    known = json.loads(path.read_text()) if path.exists() else {}
+    todo = [(m, d) for m in ("KOSPI", "KOSDAQ") for d in days if f"{m}{d}" not in known or d == days[-1]]
+
+    def one(job):
+        m, d = job
+        j = get_json(f"https://m.stock.naver.com/api/index/{m}/trend", {"bizdate": d}) or {}
+        v = [num(j.get(k)) for k in ("personalValue", "foreignValue", "institutionalValue")]
+        return f"{m}{d}", v if j.get("bizdate") == d and None not in v else None
+    with ThreadPoolExecutor(6) as ex:
+        known |= {k: v for k, v in ex.map(one, todo) if v}
+    path.write_text(json.dumps(known))
+    return {m: [{"d": d, "p": v[0], "f": v[1], "i": v[2]} for d in days if (v := known.get(f"{m}{d}"))] for m in ("KOSPI", "KOSDAQ")}
 
 
 def yahoo(symbol: str, rng: str = "1y") -> dict | None:
@@ -304,6 +448,17 @@ def yahoo(symbol: str, rng: str = "1y") -> dict | None:
         return {"close": close[-1], "prev": close[-2], "series": close[-60:]}
     except (TypeError, KeyError, IndexError):
         return None
+
+
+def products(back: int = 12) -> dict[str, str]:
+    """상장사가 거래소에 낸 주요 제품. 미리 써 둔 소개 글이 없는 새 종목에만 쓴다. 받지 못하면 빈 사전."""
+    base = "https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/master/data/listing/desc"
+    for i in range(back):
+        r = get(f"{base}/{today_kst() - dt.timedelta(days=i)}.csv", tries=1)
+        if r is not None:
+            rows = csv.DictReader(io.StringIO(r.content.decode("utf-8-sig")))
+            return {x["Code"]: re.sub(r"\s+", " ", x.get("Products") or "").strip(" -,") for x in rows if x.get("Code")}
+    return {}
 
 
 def today_kst() -> dt.date:

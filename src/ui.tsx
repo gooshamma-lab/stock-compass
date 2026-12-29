@@ -145,6 +145,20 @@ export function Plus({ on, onToggle, name }: { on: boolean; onToggle: () => void
   );
 }
 
+/** 누르면 펼쳐지는 설명 */
+export function Fold({ q, open = false, children }: { q: string; open?: boolean; children: ReactNode }) {
+  const [on, set] = useState(open);
+  const id = useId();
+  return (
+    <div className={`fold${on ? ' on' : ''}`}>
+      <Btn aria-expanded={on} aria-controls={id} onClick={() => set((o) => !o)}><span>{q}</span><motion.span className="chev" initial={false} animate={{ rotate: on ? 180 : 0 }}><Icon d="M6 9.5l6 6 6-6" /></motion.span></Btn>
+      <div id={id}><AnimatePresence initial={false}>{on && <motion.div key="x" className="veil" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ type: 'spring', stiffness: 360, damping: 38 }}>
+        <div className="inside">{children}</div></motion.div>}</AnimatePresence></div>
+    </div>
+  );
+}
+export const Say = ({ of }: { of: (string | null)[] }) => <ul className="notes">{of.filter((x): x is string => !!x).map((x) => <li key={x}>{x}</li>)}</ul>;
+
 /** 손잡이와 채움이 스프링으로 따라오는 슬라이더 */
 export function Slider({ id, label, min, max, step, value, onChange, show }: {
   id: string; label: string; min: number; max: number; step: number; value: number; onChange: (n: number) => void; show: ReactNode;
@@ -187,7 +201,7 @@ export function useGlow() {
     return () => removeEventListener('pointermove', f);
   }, []);
 }
-export const Pct = ({ v, d = 1 }: { v: number | null | undefined; d?: number }) => v == null ? <>–</> : <span className={dir(v)}>{pct(v, d)}</span>;
+export const Pct = ({ v, d = 1 }: { v: number | null | undefined; d?: number }) => v == null ? <>–</> : <span className={dir(+(v * 100).toFixed(d))}>{pct(v, d)}</span>;
 
 const slide = {
   enter: ({ dir }: Move) => ({ x: `${dir * 100}%`, y: 0 }),

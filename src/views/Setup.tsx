@@ -22,8 +22,8 @@ export function Setup({ back }: { back: () => void }) {
         <div className="step">
           <h1>{STEPS[step]}</h1>
           {step === 0 && <Choice value={me.horizon} pick={(horizon) => profile.set((o) => ({ ...o, horizon }))} items={[
-            { id: 'swing', name: `단기 ${HORIZON.swing.span}`, desc: '차트와 수급, 뉴스를 더 크게 봅니다. 자주 사고파는 만큼 비용도 더 듭니다.' },
-            { id: 'mid', name: `중기 ${HORIZON.mid.span}`, desc: '추세와 재무를 함께 봅니다. 손절 폭이 넓어 흔들림을 더 견뎌야 합니다.' }]} />}
+            { id: 'swing', name: `단기 ${HORIZON.swing.span}`, desc: '2주 안에 정리합니다. 자주 사고파는 만큼 비용이 더 들고, 과거 성적도 중기보다 들쭉날쭉했습니다.' },
+            { id: 'mid', name: `중기 ${HORIZON.mid.span}`, desc: '석 달까지 들고 갑니다. 재무도 함께 봅니다. 손절 폭이 넓어 흔들림을 더 견뎌야 합니다.' }]} />}
           {step === 1 && <Choice value={me.risk} pick={(risk) => profile.set((o) => ({ ...o, risk }))} items={(['safe', 'normal', 'bold'] as const).map((id) => ({ id, name: `${RISK[id].name}, 한 번에 ${share(RISK[id].loss, 1)}`, desc: RISK[id].desc }))} />}
           {step === 2 && <><p className="huge"><Roll value={me.capital / 10_000} format={won} />만원</p>
             <Slider id="capital" label="주식에 쓸 돈" min={0} max={MONEY.length - 1} step={1} value={at} onChange={(i) => profile.set((o) => ({ ...o, capital: MONEY[i] }))} show={`${big(me.capital)}원`} /></>}

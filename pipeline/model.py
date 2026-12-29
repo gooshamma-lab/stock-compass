@@ -11,14 +11,20 @@ import pandas as pd
 from . import features as F
 
 STEP = 5                      # 표본 간격(거래일)
+START = 255                   # 첫 표본. 52주 지표를 만들 수 있을 만큼 지난 날
 UNIVERSE = 600                # 시점별 거래대금 상위
 HORIZONS = {"swing": 10, "mid": 60}
-GRID = (5, 10, 20, 40, 60)    # 예상 범위를 추정하는 시점
-QS = (0.1, 0.25, 0.5, 0.75, 0.9)
+FLOW_FROM = "2018-10-01"      # 투자자별 수급은 이때부터 모은다. 그 전 표본은 빈칸으로 학습한다
 COST = 0.005                  # 왕복 거래비용(거래세 0.20%, 수수료, 호가 미끄러짐 포함 추정)
 PARAMS = dict(objective="regression", learning_rate=0.04, num_leaves=31, min_data_in_leaf=400, feature_fraction=0.5,
               bagging_fraction=0.6, bagging_freq=1, lambda_l2=10.0, max_bin=127, verbose=-1, seed=7)
 ROUNDS = 250
+# 매매 결과 모델: 매매 규칙대로 사고팔았을 때의 순수익을 직접 학습한다. 결과가 들쭉날쭉해서 더 뭉툭하게 배운다.
+TRADE = {**PARAMS, "min_data_in_leaf": 600, "lambda_l2": 20.0, "seed": 3}
+TRADE_ROUNDS = 200
+# 난수만 다른 모델을 여러 개 평균한다. 하나만 쓰면 자료가 같아도 난수에 따라 단기 판정의 39%가 한 단계 넘게 달라졌다.
+TURNS = 8                     # 오늘 점수를 낼 때
+CHECKS = 2                    # 지난 해를 검증할 때
 
 
 class Dataset:
@@ -28,7 +34,11 @@ class Dataset:
         c = panel["close"]
         self.dates, self.codes = c.index, np.array(c.columns)
         n = len(c)
-        self.rows = np.unique(np.r_[np.arange(n - 1, 250, -STEP), n - 1])
+        # 표본 날짜는 첫날부터 세어 고정한다. 오늘부터 거꾸로 세면 날마다 다른 자료로 배우게 되어 점수가 이유 없이 흔들린다.
+        # 여기에 오늘과, 그때 냈을 예상을 지금과 견줄 60일 전을 더한다.
+        grid = np.arange(START, n, STEP)
+        self.rows = np.unique([*grid, *(x for x in (n - 1 - max(HORIZONS.values()), n - 1) if x >= START)])
+        self.even = np.isin(self.rows, grid)
         self.C = c.ffill().to_numpy("float32")
         self.O = panel["open"].to_numpy("float32")
         self.H = panel["high"].to_numpy("float32")
@@ -51,6 +61,22 @@ class Dataset:
         self.sigma = np.clip(np.sqrt(0.5 * v**2 + 0.5 * v60**2), 0.005, 0.12)
         self.atrp = raw["atrp"][self.di, self.si]
 
+    def add(self, raw: dict[str, np.ndarray]) -> "Dataset":
+        """지표(표본 날짜 x 종목)를 더한다. 다른 지표처럼 같은 날 종목끼리의 순위로 바꿔 쓴다."""
+        self.raw |= raw
+        self.names = self.names + list(raw)
+        self.X = np.column_stack([self.X, *(F.rank_rows(a, self.mask)[self.di, self.si] for a in raw.values())]).astype("float32")
+        return self
+
+    def span(self, since: str, n: int = 60) -> np.ndarray:
+        """since 이후의 표본이 지난 n일 지표를 만들 때 들여다보는 (날짜, 종목) 자리."""
+        ok = self.dates[self.t] >= since
+        t, s = self.t[ok], self.si[ok]
+        d = np.zeros((len(self.dates) + 1, len(self.codes)), "int32")
+        np.add.at(d, (np.maximum(t - n + 1, 0), s), 1)
+        np.add.at(d, (t + 1, s), -1)
+        return np.cumsum(d, axis=0)[:-1] > 0
+
     def fwd(self, h: int, entry: str = "open") -> np.ndarray:
         """t일 종가 신호 -> 다음 날 시가 매수 -> t+h일 종가 매도 수익률. 미래가 없으면 NaN."""
         out = np.full(len(self.t), np.nan, "float32")
@@ -68,35 +94,59 @@ class Dataset:
         return np.clip((r - med) / (self.sigma * np.sqrt(h)), -3, 3).astype("float32")
 
 
-def fit(X, y, threads: int):
+def fit(X, y, trade: bool = False, turn: int = 0):
     import lightgbm as lgb
-    return lgb.train({**PARAMS, "num_threads": threads}, lgb.Dataset(X, y, free_raw_data=True), ROUNDS)
+    p = TRADE if trade else PARAMS
+    return lgb.train({**p, "seed": p["seed"] + 100 * turn, "num_threads": 1}, lgb.Dataset(X, y, free_raw_data=True), TRADE_ROUNDS if trade else ROUNDS)
 
 
 _G: dict = {}
 
 
+def _pool() -> ProcessPoolExecutor:
+    return ProcessPoolExecutor(min(4, os.cpu_count() or 1), mp_context=get_context("fork"))
+
+
 def _fold(args):
-    name, year = args
-    ds, y, h = _G["ds"], _G["y"][name], HORIZONS[name]
-    years = _G["years"]
+    name, year, turn = args
+    t, years, (X, y, gap, trade) = _G["t"], _G["years"], _G["tasks"][name]
     test = years == year
-    first = ds.t[test].min()
-    # 라벨이 검증 구간과 겹치지 않도록 h일만큼 비워 둔다.
-    train = (ds.t + h + 1 < first) & np.isfinite(y)
-    m = fit(ds.X[train], y[train], 1)
-    return name, year, m.predict(ds.X[test], num_threads=1).astype("float32")
+    # 라벨이 검증 구간과 겹치지 않도록 gap일만큼 비워 둔다.
+    train = (t + gap < t[test].min()) & np.isfinite(y)
+    return name, year, fit(X[train], y[train], trade, turn).predict(X[test], num_threads=1).astype("float32")
 
 
-def walk_forward(ds: Dataset, first_year: int) -> dict[str, np.ndarray]:
-    """해마다 그 이전 데이터로만 학습해 그 해를 예측한다. 결과는 한 번도 보지 않은 구간의 점수."""
+def walk_forward(ds: Dataset, first_year: int, tasks: dict[str, tuple] | None = None) -> dict[str, np.ndarray]:
+    """해마다 그 이전 데이터로만 학습해 그 해를 예측한다. 결과는 한 번도 보지 않은 구간의 점수.
+
+    tasks: 이름 -> (지표, 라벨, 라벨이 내다보는 일수, 매매 결과 모델인지)"""
+    tasks = tasks or {k: (ds.X, ds.label(h), h + 1, False) for k, h in HORIZONS.items()}
     years = ds.dates.year.to_numpy()[ds.t]
-    _G.update(ds=ds, years=years, y={k: ds.label(h) for k, h in HORIZONS.items()})
-    out = {k: np.full(len(ds.t), np.nan, "float32") for k in HORIZONS}
-    jobs = [(k, int(y)) for y in sorted(set(years[years >= first_year]), reverse=True) for k in HORIZONS]
-    with ProcessPoolExecutor(min(4, os.cpu_count() or 1), mp_context=get_context("fork")) as ex:
+    _G.update(t=ds.t, years=years, tasks=tasks)
+    out = {k: np.where(years >= first_year, 0, np.nan).astype("float32") for k in tasks}
+    jobs = [(k, int(y), i) for y in sorted(set(years[years >= first_year]), reverse=True) for k in tasks for i in range(CHECKS)]
+    with _pool() as ex:
         for name, year, pred in ex.map(_fold, jobs):
-            out[name][years == year] = pred
+            out[name][years == year] += pred / CHECKS
+    _G.clear()
+    return out
+
+
+def _last(args):
+    name, turn = args
+    now, (X, y, _, trade) = _G["now"], _G["tasks"][name]
+    ok = np.isfinite(y)
+    return name, fit(X[ok], y[ok], trade, turn).predict(X[now], pred_contrib=True, num_threads=1)
+
+
+def forces(tasks: dict[str, tuple], now: np.ndarray) -> dict[str, np.ndarray]:
+    """모든 자료로 학습한 모델들이 now 표본의 지표마다 매긴 기여(평균). 한 줄을 더하면 그 종목의 예측값이다. 마지막 칸은 모든 종목에 같은 기준값."""
+    _G.update(now=now, tasks=tasks)
+    out: dict[str, np.ndarray] = {}
+    with _pool() as ex:
+        for name, c in ex.map(_last, [(k, i) for k in tasks for i in range(TURNS)]):
+            out[name] = out.get(name, 0) + c / TURNS
+    _G.clear()
     return out
 
 
@@ -104,45 +154,21 @@ def pct_by_date(ds: Dataset, score: np.ndarray) -> np.ndarray:
     return pd.Series(score).groupby(ds.di).rank(pct=True).to_numpy("float32")
 
 
-def range_tables(ds: Dataset, pct: dict[str, np.ndarray], sel: np.ndarray) -> dict:
-    """점수 10분위별로 이후 수익률이 실제로 어떻게 퍼졌는지 (변동성 단위)."""
-    out = {}
-    for h in GRID:
-        p = pct["swing" if h <= 10 else "mid"]
-        r = ds.fwd(h, "close")
-        z = np.log1p(r) / (ds.sigma * np.sqrt(h))
-        ok = sel & np.isfinite(z) & np.isfinite(p)
-        pooled = np.quantile(z[ok], QS)
-        up_all = float((r[ok] > COST).mean())
-        dec = np.clip((p * 10).astype("float32"), 0, 9.999)
-        rows = []
-        for d in range(10):
-            k = ok & (dec >= d) & (dec < d + 1)
-            w = k.sum() / (k.sum() + 2000)    # 표본이 적으면 전체 분포 쪽으로 당긴다
-            q = w * np.quantile(z[k], QS) + (1 - w) * pooled if k.sum() > 50 else pooled
-            rows.append({"q": [round(float(x), 4) for x in q],
-                         "up": round(float(w * (r[k] > COST).mean() + (1 - w) * up_all), 4) if k.sum() > 50 else round(up_all, 4),
-                         "mean": round(float(np.mean(r[k])) if k.sum() > 50 else float(np.mean(r[ok])), 5), "n": int(k.sum())})
-        out[h] = rows
-    return out
+def trade_label(ds: Dataset, result: np.ndarray) -> np.ndarray:
+    """매매 순수익을 하루 변동폭으로 나누고 그날 평균을 뺀 값."""
+    y = result / (ds.atrp + 0.01)
+    return np.clip(y - pd.Series(y).groupby(ds.di).transform("mean").to_numpy(), -8, 12).astype("float32")
 
 
-def coverage(ds: Dataset, pct, tables, sel) -> dict:
-    """예상 범위(10~90%)가 실제로 80% 안팎을 담았는지. tables는 sel 이전 구간에서 만든 것."""
-    out = {}
-    for name, h in HORIZONS.items():
-        z = np.log1p(ds.fwd(h, "close")) / (ds.sigma * np.sqrt(h))
-        ok = sel & np.isfinite(z) & np.isfinite(pct[name])
-        d = np.clip((pct[name][ok] * 10).astype(int), 0, 9)
-        q = np.array([r["q"] for r in tables[h]])[d]
-        out[name] = round(float(((z[ok] >= q[:, 0]) & (z[ok] <= q[:, 4])).mean()), 4)
-    return out
+def blend(rank: np.ndarray, trade: np.ndarray) -> np.ndarray:
+    """상대 수익률 순위와 매매 결과 순위를 1:2로 섞는다. 2013~2020년과 2021년 이후 모두 하나만 쓸 때보다 나았다."""
+    return rank + 2 * trade
 
 
 def evaluate(ds: Dataset, pct: np.ndarray, score: np.ndarray, h: int, index_close: pd.Series, top: int = 20) -> dict:
     """순위 상관(IC), 분위별 수익률, 상위 20종목 모의 운용. calm은 변동이 작은 순서로만 고른 단순한 비교 대상."""
     r = ds.fwd(h)
-    df = pd.DataFrame({"d": ds.di, "p": pct, "s": score, "r": r, "calm": -ds.X[:, ds.names.index("atrp")]}).dropna()
+    df = pd.DataFrame({"d": ds.di, "p": pct, "s": score, "r": r, "calm": -ds.X[:, ds.names.index("atrp")]})[ds.even[ds.di]].dropna()
     g = df.groupby("d")
     ic = g.apply(lambda x: x["p"].corr(x["r"].rank()), include_groups=False)
     calm_ic = g.apply(lambda x: x["calm"].corr(x["r"].rank()), include_groups=False).mean()

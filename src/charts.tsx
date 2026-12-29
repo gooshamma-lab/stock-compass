@@ -1,9 +1,9 @@
 import { motion } from 'motion/react';
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from 'react';
-import { day, pct, shortDay, won } from './lib';
-import type { Detail, Plan } from './types';
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from 'react';
+import { big, day, pct, share, shortDay } from './lib';
+import type { N, Sector, View } from './types';
 
-function useWidth<T extends HTMLElement>(): [RefObject<T | null>, number] {
+export function useWidth<T extends HTMLElement>(): [RefObject<T | null>, number] {
   const ref = useRef<T>(null);
   const [w, set] = useState(0);
   useEffect(() => {
@@ -21,7 +21,7 @@ export function ticks(lo: number, hi: number, n = 5): number[] {
   for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-6; v += step) out.push(+v.toPrecision(12));
   return out;
 }
-const path = (p: [number, number][]) => p.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`).join('');
+export const path = (p: [number, number][]) => p.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`).join('');
 
 /** 포인터와 방향키로 X 위치를 고르는 공통 동작 */
 function useCursor(n: number, at: (x: number) => number) {
@@ -43,91 +43,10 @@ function Tip({ x, w, children }: { x: number; w: number; children: ReactNode }) 
   const left = x > w / 2;
   return <div className="tip" style={left ? { right: w - x + 12 } : { left: x + 12 }}>{children}</div>;
 }
-const sma = (c: number[], n: number) => {
+export const sma = (c: number[], n: number) => {
   let s = 0;
   return c.map((v, i) => { s += v - (i >= n ? c[i - n] : 0); return i >= n - 1 ? s / n : null; });
 };
-
-/** 지난 주가(봉) + 매매 가격선 + 앞으로 60거래일 예상 범위 */
-export function PriceChart({ d, plan, price, span, ahead }: { d: Detail; plan: Plan; price: number; span: number; ahead: number }) {
-  const [box, w] = useWidth<HTMLDivElement>();
-  const H = w < 520 ? 330 : 420, vol = 54, top = 14, axis = 24, right = 74, left = 54;
-  const from = Math.max(0, d.c.length - span);
-  const n = d.c.length - from;
-  const base = d.c[d.c.length - 1];
-  const cone = useMemo(() => {
-    const k = d.cone.d.filter((x) => x <= ahead).length;
-    return { d: d.cone.d.slice(0, k), ...Object.fromEntries((['p10', 'p25', 'p50', 'p75', 'p90'] as const).map((q) => [q, d.cone[q].slice(0, k).map((v) => v * base)])) } as Detail['cone'];
-  }, [d, ahead, base]);
-  const m20 = useMemo(() => sma(d.c, 20).slice(from), [d, from]);
-  const m60 = useMemo(() => sma(d.c, 60).slice(from), [d, from]);
-  const pw = Math.max(60, w - right);
-  const step = (pw - left) / (n + ahead + 1);
-  const X = (i: number) => left + (i + 0.5) * step;
-  const ph = H - top - vol - axis - 10;
-  const rows = useMemo(() => d.c.slice(from).map((c, i) => ({ d: d.d[from + i], o: d.o[from + i] ?? c, h: d.h[from + i] ?? c, l: d.l[from + i] ?? c, c, v: d.v[from + i] ?? 0 })), [d, from]);
-  const all = [...rows.flatMap((r) => [r.h, r.l]), ...cone.p10, ...cone.p90, plan.sell, plan.stop, price];
-  const pad = (Math.max(...all) - Math.min(...all)) * 0.04;
-  const lo = Math.max(0, Math.min(...all) - pad), hi = Math.max(...all) + pad;
-  const Y = (v: number) => top + (1 - (v - lo) / (hi - lo)) * ph;
-  const vmax = Math.max(1, ...rows.map((r) => r.v));
-  const cur = useCursor(n + cone.d.length, (x) => {
-    const i = Math.max(0, Math.round((x - left) / step - 0.5));
-    if (i < n) return i;
-    let b = 0;
-    cone.d.forEach((q, j) => { if (Math.abs(q - (i - n + 1)) < Math.abs(cone.d[b] - (i - n + 1))) b = j; });
-    return n + b;
-  });
-  const cx = (j: number) => X(n - 1 + cone.d[j]);
-  const band = (a: number[], b: number[]) => `${path([[X(n - 1), Y(base)], ...a.map((v, j): [number, number] => [cx(j), Y(v)])])}${path(b.map((v, j): [number, number] => [cx(j), Y(v)]).reverse()).replace('M', 'L')}Z`;
-  const lines = [{ k: '매도', v: plan.sell }, { k: '매수', v: plan.buy }, { k: '손절', v: plan.stop }].map((l) => ({ ...l, y: Y(l.v), ty: Y(l.v) }));
-  lines.sort((a, b) => a.y - b.y);
-  for (let i = 1; i < lines.length; i++) lines[i].ty = Math.max(lines[i].ty, lines[i - 1].ty + 30);
-  const over = lines[2].ty - (top + ph - 8);
-  if (over > 0) for (let i = 2; i >= 0; i--) lines[i].ty = Math.min(lines[i].ty, top + ph - 8 - (2 - i) * 30);
-  const bw = Math.max(1, Math.min(11, step * 0.66));
-  const sel = cur.i;
-  const months: { i: number; t: string }[] = [];
-  rows.forEach((r, i) => { if (i && r.d.slice(0, 7) !== rows[i - 1].d.slice(0, 7) && X(i) - (months.length ? X(months[months.length - 1].i) : -60) > 58 && X(i) < X(n - 1) - 30) months.push({ i, t: `${+r.d.slice(5, 7)}월` }); });
-  return (
-    <div className="chart" ref={box}>
-      <div className="legend">
-        <span><i className="k stroke" style={{ background: 'var(--s-aqua)' }} />20일 평균</span>
-        <span><i className="k stroke" style={{ background: 'var(--s-violet)' }} />60일 평균</span>
-        <span><i className="k stroke" style={{ background: 'var(--ink)' }} />예상 중간값</span>
-        <span><i className="k" style={{ background: 'var(--mark)' }} />절반이 들어온 범위</span>
-        <span><i className="k soft" />80%가 들어온 범위</span>
-      </div>
-      {w > 0 && <svg width={w} height={H} role="img" aria-label={`최근 ${n}거래일 주가와 앞으로 ${ahead}거래일 예상 범위`} {...cur.bind}>
-        {ticks(lo, hi, 5).filter((t) => Y(t) > top && Y(t) < top + ph).map((t) => <g key={t}><line x1={left} x2={pw} y1={Y(t)} y2={Y(t)} className="grid" /><text x={left - 7} y={Y(t) + 4} className="ax" textAnchor="end">{won(t)}</text></g>)}
-        <path d={band(cone.p10, cone.p90)} className="cone80" /><path d={band(cone.p25, cone.p75)} className="cone50" />
-        <path d={path([[X(n - 1), Y(base)], ...cone.p50.map((v, j): [number, number] => [cx(j), Y(v)])])} className="median" />
-        {rows.map((r, i) => {
-          const up = r.c >= r.o, a = Y(Math.max(r.o, r.c)), b = Y(Math.min(r.o, r.c));
-          return <g key={r.d} className={up ? 'cu' : 'cd'}>
-            <line x1={X(i)} x2={X(i)} y1={Y(r.h)} y2={Y(r.l)} /><rect x={X(i) - bw / 2} y={a} width={bw} height={Math.max(1, b - a)} />
-            <rect className="vb" x={X(i) - bw / 2} y={H - axis - (r.v / vmax) * vol} width={bw} height={(r.v / vmax) * vol} /></g>;
-        })}
-        {([[m20, 'aqua'], [m60, 'violet']] as const).map(([m, c]) => <path key={c} className="ma" style={{ stroke: `var(--s-${c})` }} d={path(m.flatMap((v, i): [number, number][] => (v === null ? [] : [[X(i), Y(v)]])))} />)}
-        {lines.map((l) => <g key={l.k}>
-          <line x1={left} x2={pw} y1={l.y} y2={l.y} className="ref" /><line x1={pw} x2={pw + 8} y1={l.y} y2={l.ty} className="lead" />
-          <text x={pw + 11} y={l.ty - 1} className="rk">{l.k}</text><text x={pw + 11} y={l.ty + 13} className="rv">{won(l.v)}</text></g>)}
-        <line x1={X(n - 1) + step / 2} x2={X(n - 1) + step / 2} y1={top} y2={H - axis} className="now" />
-        <text x={X(n - 1) + step / 2 + 6} y={H - axis - 6} className="ax">{ahead}거래일 예상</text>
-        {months.map((m) => <text key={m.i} x={X(m.i)} y={H - 7} className="ax" textAnchor="middle">{m.t}</text>)}
-        <text x={X(n - 1)} y={H - 7} className="ax strong" textAnchor="middle">{shortDay(d.d[d.d.length - 1]).replace('월 ', '/').replace('일', '')}</text>
-        <line x1={left} x2={pw} y1={H - axis} y2={H - axis} className="base" />
-        {sel !== null && <line x1={sel < n ? X(sel) : cx(sel - n)} x2={sel < n ? X(sel) : cx(sel - n)} y1={top} y2={H - axis} className="cross" />}
-        <rect width={pw} height={H} fill="transparent" />
-      </svg>}
-      {sel !== null && (sel < n
-        ? <Tip x={X(sel)} w={w}><b>{won(rows[sel].c)}원</b><small>{shortDay(rows[sel].d)} 종가</small>
-          <dl><dt>시가</dt><dd>{won(rows[sel].o)}</dd><dt>고가</dt><dd>{won(rows[sel].h)}</dd><dt>저가</dt><dd>{won(rows[sel].l)}</dd><dt>거래량</dt><dd>{won(rows[sel].v)}</dd></dl></Tip>
-        : <Tip x={cx(sel - n)} w={w}><b>{won(cone.p50[sel - n])}원</b><small>{cone.d[sel - n]}거래일 뒤 중간값</small>
-          <dl><dt>절반 범위</dt><dd>{won(cone.p25[sel - n])}~{won(cone.p75[sel - n])}</dd><dt>80% 범위</dt><dd>{won(cone.p10[sel - n])}~{won(cone.p90[sel - n])}</dd></dl></Tip>)}
-    </div>
-  );
-}
 
 export interface Series { name: string; v: number[]; color: string; soft?: boolean }
 /** 선 그래프 하나로 지수, 공포 탐욕, 수급 누적, 모의 운용 곡선을 모두 그린다. */
@@ -235,5 +154,122 @@ export function TwinChart({ v, now }: { v: number[]; now: number[] }) {
       <path d={path(now.map((x, i) => [X((i / (now.length - 1)) * (cut - 0.35)), Y(x)]))} className="ln" style={{ stroke: 'var(--s-gray)' }} />
       <path d={path(v.map((x, i) => [X(i), Y(x)]))} className="ln" style={{ stroke: 'var(--s-violet)' }} />
     </svg>
+  );
+}
+
+/** 사각형 지도. 값이 큰 순서로 넣으면 정사각형에 가깝게 나눈다. */
+function squarify(v: number[], W: number, H: number) {
+  const out: { x: number; y: number; w: number; h: number }[] = [];
+  let [x, y, w, h, left, i] = [0, 0, W, H, v.reduce((a, b) => a + b, 0), 0];
+  while (i < v.length) {
+    const side = Math.min(w, h), k = (w * h) / left;
+    const worst = (n: number, sum: number) => { const t = (sum * k) / side; return Math.max(...v.slice(i, i + n).map((a) => { const len = (a * k) / t; return Math.max(t / len, len / t); })); };
+    let n = 1, sum = v[i], best = worst(1, sum);
+    while (i + n < v.length) { const q = worst(n + 1, sum + v[i + n]); if (q > best) break; best = q; sum += v[i + n]; n++; }
+    const thick = (sum * k) / side;
+    let at = 0;
+    for (const a of v.slice(i, i + n)) { const len = (a * k) / thick; out.push(w >= h ? { x, y: y + at, w: thick, h: len } : { x: x + at, y, w: len, h: thick }); at += len; }
+    if (w >= h) { x += thick; w -= thick; } else { y += thick; h -= thick; }
+    left -= sum; i += n;
+  }
+  return out;
+}
+/** 업종 지도. 넓이는 시가총액의 제곱근, 색은 등락률. */
+export function Treemap({ rows, k, on, pick }: { rows: Sector[]; k: 0 | 1 | 2; on: number; pick: (id: number) => void }) {
+  const [box, w] = useWidth<HTMLDivElement>();
+  const h = w < 620 ? 560 : 400, top = [.03, .08, .16][k];
+  /** 칸에 맞춰 이름을 한 줄에서 세 줄로 나눈다. 가운뎃점이나 띄어쓰기가 있으면 거기서 끊는다. */
+  const label = (name: string, w: number, h: number) => {
+    for (const n of name.length < 4 ? [1] : [1, 2, 3]) {
+      const gap = name.search(/[· ]/) + 1, cut = Math.ceil(name.length / n);
+      const lines = n === 2 && gap ? [name.slice(0, gap), name.slice(gap)] : Array.from({ length: n }, (_, i) => name.slice(i * cut, (i + 1) * cut)).filter(Boolean);
+      const size = Math.min(n > 1 ? 12 : Math.min(19, Math.max(11, Math.sqrt(w * h) / 6.5)), (w - 8) / (Math.max(...lines.map((t) => t.length)) * .94));
+      if (size >= 10 && h > size * n * 1.3 + 4) return { size, lines };
+    }
+    return { size: 10, lines: [] as string[] };
+  };
+  const cells = w ? squarify(rows.map((r) => Math.sqrt(r.cap)), w, h) : [];
+  return (
+    <div className="map" ref={box} style={{ height: h }}>
+      {cells.map((c, i) => {
+        const r = rows[i], x = r.chg[k], a = Math.min(1, Math.abs(x) / top), { size, lines } = label(r.name, c.w, c.h);
+        return <button type="button" key={r.id} className={`cell${on === r.id ? ' on' : ''}`} aria-pressed={on === r.id} aria-label={`${r.name} ${pct(x)}`} title={`${r.name} ${pct(x)}`} onClick={() => pick(r.id)}
+          style={{ left: c.x, top: c.y, width: c.w - 2, height: c.h - 2, fontSize: size, background: `color-mix(in oklab,var(--t-0),var(--t-${x < 0 ? 'down' : 'up'}) ${Math.round(a * 100)}%)` }}>
+          {lines.map((t) => <b key={t}>{t}</b>)}{c.h > size * (lines.length * 1.3 + 1.5) && c.w > size * 3.2 && lines.length > 0 && <span>{pct(x)}</span>}</button>;
+      })}
+    </div>
+  );
+}
+
+/** 목표가와 손절가 가운데 어느 쪽에 먼저 닿는지, 날이 지날수록 */
+export function Race({ win, lose, h = 240 }: { win: number[]; lose: number[]; h?: number }) {
+  const [box, w] = useWidth<HTMLDivElement>();
+  const n = win.length, top = 8, axis = 24, right = 104, pw = Math.max(40, w - right);
+  const X = (i: number) => (i / n) * pw, Y = (v: number) => top + (1 - v / 1000) * (h - top - axis);
+  const cur = useCursor(n + 1, (x) => Math.round((x / pw) * n));
+  const at = (v: number[], i: number) => (i ? v[i - 1] : 0);
+  const up = path([0, ...win].map((v, i) => [X(i), Y(1000 - v)])), dn = path([0, ...lose].map((v, i) => [X(i), Y(v)]));
+  const a = win[n - 1], b = lose[n - 1], i = cur.i ?? n;
+  const mids = [Y(1000 - a / 2), Y((1000 - a + b) / 2), Y(b / 2)];
+  mids[0] = Math.max(mids[0], 22); mids[2] = Math.min(mids[2], h - axis - 12);
+  return (
+    <div className="chart" ref={box}>
+      {w > 0 && <svg width={w} height={h} role="img" aria-label={`${n}거래일 안에 목표가에 먼저 닿을 확률 ${(a / 10).toFixed(0)}%, 손절가에 먼저 닿을 확률 ${(b / 10).toFixed(0)}%`} {...cur.bind}>
+        <rect x="0" y={top} width={pw} height={h - top - axis} className="wait" />
+        <path d={`${up}L${pw} ${top}L0 ${top}Z`} className="won" /><path d={`${dn}L${pw} ${h - axis}L0 ${h - axis}Z`} className="lost" />
+        {([['목표 먼저', at(win, i), 'up'], ['둘 다 아님', 1000 - at(win, i) - at(lose, i), ''], ['손절 먼저', at(lose, i), 'down']] as const).map(([t, v, c], j) => <g key={t} transform={`translate(${pw + 12} ${mids[j]})`}><text dy="-3">{t}</text><text dy="16" className={`fat ${c}`}>{(v / 10).toFixed(0)}%</text></g>)}
+        <line x1="0" x2={pw} y1={h - axis} y2={h - axis} className="base" />
+        {[0, .5, 1].map((t) => <text key={t} x={pw * t} y={h - 6} textAnchor={t === 0 ? 'start' : t === 1 ? 'end' : 'middle'}>{t ? `${Math.round(n * t)}일` : '오늘'}</text>)}
+        {cur.i !== null && <><line x1={X(i)} x2={X(i)} y1={top} y2={h - axis} className="cross" /><text x={X(i)} y={top + 14} dx={i > n / 2 ? -6 : 6} textAnchor={i > n / 2 ? 'end' : 'start'} className="strong">{i ? `${i}거래일 안에` : '오늘'}</text></>}
+        <rect width={pw} height={h} fill="transparent" />
+      </svg>}
+    </div>
+  );
+}
+
+/** 기간 끝의 80% 범위와 목표, 손절. 목록의 모든 행이 같은 눈금을 쓴다. */
+export function RangeBar({ v, price, wide }: { v: View; price: number; wide: number }) {
+  const X = (r: number) => 50 + Math.max(-49, Math.min(49, (r / wide) * 50)), p = v.plan;
+  const lo = X(v.lo / 1000), hi = X(v.hi / 1000), sell = X(p.sell / price - 1), stop = X(p.stop / price - 1);
+  return (
+    <span className="rb" role="img" aria-label={`80% 범위 ${pct(v.lo / 1000, 0)}에서 ${pct(v.hi / 1000, 0)}, 목표 ${pct(p.sell / price - 1, 0)}, 손절 ${pct(p.stop / price - 1, 0)}`}>
+      <motion.i className="rng" initial={false} animate={{ left: `${lo}%`, width: `${hi - lo}%` }} transition={{ type: 'spring', stiffness: 260, damping: 32 }} />
+      <i className="mid" /><motion.i className="tk stop" initial={false} animate={{ left: `${stop}%` }} /><motion.i className="tk sell" initial={false} animate={{ left: `${sell}%` }} />
+      <small style={{ left: `${lo}%` }}>{pct(v.lo / 1000, 0)}</small><small style={{ left: `${hi}%` }}>{pct(v.hi / 1000, 0)}</small>
+    </span>
+  );
+}
+
+/** 예상한 확률과 실제로 닿은 비율. 점이 대각선에 가까울수록 정확하다. */
+export function Calib({ bins }: { bins: { p: number; y: number; n: number }[] }) {
+  const S = 300, a = 42, b = 34, m = Math.min(1, Math.ceil(Math.max(...bins.flatMap((x) => [x.p, x.y])) * 10 + .5) / 10);
+  const X = (v: number) => a + (v / m) * (S - a - 12), Y = (v: number) => S - b - (v / m) * (S - b - 12);
+  const t = ticks(0, m, 5);
+  return (
+    <svg viewBox={`0 0 ${S} ${S}`} className="calib" role="img" aria-label={`예상한 확률과 실제 비율: ${bins.map((x) => `${share(x.p)} 예상에 ${share(x.y)}`).join(', ')}`}>
+      {t.map((v) => <g key={v}><line x1={a} x2={S - 12} y1={Y(v)} y2={Y(v)} className="grid" /><text x={a - 6} y={Y(v) + 4} textAnchor="end">{share(v)}</text><text x={X(v)} y={S - b + 16} textAnchor="middle">{share(v)}</text></g>)}
+      <line x1={X(0)} y1={Y(0)} x2={X(m)} y2={Y(m)} className="ref" />
+      <path d={path(bins.map((x) => [X(x.p), Y(x.y)]))} className="ln" style={{ stroke: 'var(--ink)' }} />
+      {bins.map((x) => <circle key={x.p} cx={X(x.p)} cy={Y(x.y)} r="5" className="dot"><title>{`${share(x.p)}로 예상한 ${x.n.toLocaleString('ko-KR')}건 가운데 실제 ${share(x.y)}`}</title></circle>)}
+      <text x={(S + a) / 2} y={S - 3} textAnchor="middle">예상한 확률</text><text transform={`translate(11 ${(S - b) / 2}) rotate(-90)`} textAnchor="middle">실제로 닿은 비율</text>
+    </svg>
+  );
+}
+
+/** 해마다의 실적 막대. 추정치는 옅게. */
+export function Years({ name, years, est, v }: { name: string; years: string[]; est: boolean[]; v: N[] }) {
+  const ok = v.filter((x): x is number => x !== null), W = 300, H = 170, top = 26, axis = 24;
+  if (!ok.length) return null;
+  const hi = Math.max(0, ...ok), lo = Math.min(0, ...ok), Y = (x: number) => top + (1 - (x - lo) / (hi - lo || 1)) * (H - top - axis - (lo < 0 ? 14 : 0));
+  const slot = W / v.length, bw = Math.min(46, slot * .62);
+  return (
+    <figure className="years"><figcaption>{name}</figcaption>
+      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${name} ${years.map((y, i) => `${y.slice(0, 4)}년 ${v[i] === null ? '자료 없음' : big(v[i]! * 1e8)}${est[i] ? ' 추정' : ''}`).join(', ')}`}>
+        <line x1="0" x2={W} y1={Y(0)} y2={Y(0)} className="base" />
+        {v.map((x, i) => { const c = (i + .5) * slot, y = x === null ? 0 : Y(x); return <g key={years[i]}>
+          {x !== null && <><rect x={c - bw / 2} y={Math.min(y, Y(0))} width={bw} height={Math.max(1.5, Math.abs(y - Y(0)))} rx="3" className={`${x < 0 ? 'neg' : 'pos'}${est[i] ? ' est' : ''}`} />
+            <text x={c} y={x < 0 ? y + 14 : y - 7} textAnchor="middle" className="strong">{big(x * 1e8)}</text></>}
+          <text x={c} y={H - 5} textAnchor="middle">{years[i].slice(0, 4)}{est[i] ? ' 추정' : ''}</text></g>; })}
+      </svg></figure>
   );
 }
